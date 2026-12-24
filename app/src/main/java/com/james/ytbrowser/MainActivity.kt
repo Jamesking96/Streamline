@@ -105,8 +105,8 @@ class MainActivity : Activity() {
             },
             { GeckoResult.fromValue<WebExtension>(null) }
         ).accept(
-            { session.loadUri(START_URL) },
-            { session.loadUri(START_URL) }
+            { session.loadUri(startUrl(intent)) },
+            { session.loadUri(startUrl(intent)) }
         )
 
         // Android 13+ back handling (needed because targetSdk 36 uses predictive back)
@@ -115,6 +115,16 @@ class MainActivity : Activity() {
                 OnBackInvokedDispatcher.PRIORITY_DEFAULT
             ) { if (!handleBack()) finish() }
         }
+    }
+
+    /** A YouTube link passed in the launch intent (e.g. `adb shell am start ... -d <url>`), else the home page. */
+    private fun startUrl(intent: Intent?): String =
+        intent?.dataString?.takeIf { DomainPolicy.isAllowed(it) && it.startsWith("https://") } ?: START_URL
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val url = intent.dataString
+        if (url != null && DomainPolicy.isAllowed(url) && url.startsWith("https://")) session.loadUri(url)
     }
 
     @Deprecated("Used only below Android 13")
@@ -217,8 +227,6 @@ class MainActivity : Activity() {
     private var isPlaying = false
     private var videoPosition = -1.0
     private var videoAspect = Rational(16, 9)
-    private var pipFullscreenRequested = false   // we asked the page for full screen to fill the PiP
-    private var fullscreenForPip = false
     private var pipJustClosed = false            // left PiP without coming back to the full app
 
     private val mediaDelegate = object : MediaSession.Delegate {
@@ -257,6 +265,7 @@ class MainActivity : Activity() {
     }
 
     private fun setPlaying(playing: Boolean) {
+        if (isPlaying != playing) Log.i(Gecko.TAG, "Playback ${if (playing) "started" else "stopped"} on $currentUrl")
         isPlaying = playing
         updatePipParams()
     }
@@ -284,10 +293,18 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Android 8-11: no auto-enter, so jump into the pop-out when the user leaves mid-video. */
+    /** Ask the page to show only the video (or go back to normal). */
+    private fun sendPipLayout(on: Boolean) {
+        helperPort?.postMessage(JSONObject().put("action", if (on) "pipEnter" else "pipExit"))
+    }
+
+    /** Home pressed. Switch the page to video-only *before* the pop-out opens, then open it on Android 8-11. */
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (Build.VERSION.SDK_INT < 31 && isPlaying && isVideoPage()) {
+        Log.i(Gecko.TAG, "Leaving app: playing=$isPlaying videoPage=${isVideoPage()} media=${mediaSession != null} helper=${helperPort != null}")
+        if (!isPlaying || !isVideoPage()) return
+        sendPipLayout(true)
+        if (Build.VERSION.SDK_INT < 31) {   // Android 12+ opens it automatically (auto-enter)
             try {
                 enterPictureInPictureMode(pipParams())
             } catch (e: IllegalStateException) {
@@ -301,24 +318,19 @@ class MainActivity : Activity() {
         if (inPip) {
             pipJustClosed = false
             swipeIndicator.alpha = 0f
-            // Fill the little window with just the video, not the whole page
-            if (!isFullscreen) {
-                helperPort?.let {
-                    pipFullscreenRequested = true
-                    it.postMessage(JSONObject().put("action", "enterFullscreen"))
-                }
-            }
+            sendPipLayout(true)
         } else {
             // Either expanded back to the full app (onResume follows) or closed with X (onStop follows)
             pipJustClosed = true
-            if (isFullscreen && fullscreenForPip) session.exitFullScreen()
-            fullscreenForPip = false
+            sendPipLayout(false)
         }
     }
 
     override fun onResume() {
         super.onResume()
         pipJustClosed = false
+        // Back in the full app (also covers the case where the pop-out never opened)
+        if (!isInPictureInPictureMode) sendPipLayout(false)
     }
 
     override fun onStop() {
@@ -443,6 +455,26 @@ class MainActivity : Activity() {
         override fun onConnect(port: WebExtension.Port) {
             helperPort = port
             port.setDelegate(object : WebExtension.PortDelegate {
+                override fun onPortMessage(message: Any, port: WebExtension.Port) {
+                    // The page reports the video's size so the pop-out window matches its shape
+                    val msg = message as? JSONObject ?: return
+                    if (msg.optString("type") == "log") {
+                        Log.i(Gecko.TAG, "page: ${msg.optString("text")}")
+                        return
+                    }
+                    if (msg.optString("type") != "videoSize") return
+                    val w = msg.optInt("width")
+                    val h = msg.optInt("height")
+                    if (w <= 0 || h <= 0) return
+                    // Android only allows shapes between 1:2.39 (tall) and 2.39:1 (wide)
+                    val ratio = (w.toDouble() / h).coerceIn(1 / 2.39 + 0.01, 2.39 - 0.01)
+                    val newAspect = Rational((ratio * 1000).toInt(), 1000)
+                    if (newAspect != videoAspect) {
+                        videoAspect = newAspect
+                        updatePipParams()
+                    }
+                }
+
                 override fun onDisconnect(port: WebExtension.Port) {
                     if (helperPort == port) helperPort = null
                 }
@@ -475,15 +507,12 @@ class MainActivity : Activity() {
         isFullscreen = on
         if (on) {
             fullscreenFromRotation = rotationFullscreenRequested
-            fullscreenForPip = pipFullscreenRequested
             rotationFullscreenRequested = false
-            pipFullscreenRequested = false
         } else {
             fullscreenFromRotation = false
-            fullscreenForPip = false
         }
-        if (fullscreenForPip || isInPictureInPictureMode) {
-            // Full screen only to fill the pop-out: leave orientation and system bars alone
+        if (isInPictureInPictureMode) {
+            // Inside the pop-out: leave orientation and system bars alone
             container.requestApplyInsets()
             return
         }
