@@ -1,8 +1,25 @@
+# Build output and caches
 .gradle/
 .kotlin/
 build/
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+
+# Machine-specific (contains local paths)
 /local.properties
+
+# IDE
 .idea/
 *.iml
+
+# Signing keys and their passwords - never commit these
+*.jks
+*.keystore
+keystore.properties
+signing.properties
+
+# Scratch downloads, screenshots and test captures
 /_downloads/
-captures/
