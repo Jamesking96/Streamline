@@ -1,8 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">YT Browser</string>
+    <string name="app_name">Streamline</string>
     <string name="ublock_settings">uBlock Origin settings</string>
     <string name="ublock_settings_short">uBlock settings</string>
     <string name="swipe_back">Release to go back</string>
+    <string name="pip_play">Play</string>
+    <string name="pip_pause">Pause</string>
+    <string name="pip_rewind">Back 10 seconds</string>
+    <string name="pip_forward">Forward 10 seconds</string>
     <string name="ublock_not_ready">uBlock Origin is still starting up - try again in a moment</string>
 </resources>

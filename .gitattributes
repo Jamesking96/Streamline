@@ -1,0 +1,7 @@
+* text=auto
+# Shell script must keep Unix line endings to run on macOS/Linux/CI
+gradlew text eol=lf
+*.bat text eol=crlf
+*.jar binary
+*.xpi binary
+*.png binary

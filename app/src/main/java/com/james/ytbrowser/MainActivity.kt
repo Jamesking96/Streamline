@@ -1,6 +1,15 @@
 package com.james.ytbrowser
 
 import android.app.Activity
+import android.app.PendingIntent
+import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.IntentFilter
+import android.graphics.drawable.Icon
+import android.util.Rational
+import org.mozilla.geckoview.MediaSession
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.ActivityInfo
@@ -71,7 +80,9 @@ class MainActivity : Activity() {
         session.navigationDelegate = navigationDelegate
         session.contentDelegate = contentDelegate
         session.permissionDelegate = permissionDelegate
+        session.mediaSessionDelegate = mediaDelegate
         session.open(runtime)
+        registerPipControls()
         geckoView.setSession(session)
 
         // uBO updates its toolbar badge (blocked count) on almost every request. With no handler on
@@ -196,6 +207,182 @@ class MainActivity : Activity() {
         }
     }
 
+    // ---- Pop-out player (Android picture-in-picture) ----
+    //
+    // When a video is playing and you press Home, the app shrinks into Android's floating video
+    // window. Android draws the window and its close / expand buttons and lets you drag and pinch
+    // to resize it; the app supplies the aspect ratio and the play-pause / skip buttons.
+
+    private var mediaSession: MediaSession? = null
+    private var isPlaying = false
+    private var videoPosition = -1.0
+    private var videoAspect = Rational(16, 9)
+    private var pipFullscreenRequested = false   // we asked the page for full screen to fill the PiP
+    private var fullscreenForPip = false
+    private var pipJustClosed = false            // left PiP without coming back to the full app
+
+    private val mediaDelegate = object : MediaSession.Delegate {
+        override fun onActivated(session: GeckoSession, mediaSession: MediaSession) {
+            this@MainActivity.mediaSession = mediaSession
+        }
+
+        override fun onDeactivated(session: GeckoSession, mediaSession: MediaSession) {
+            this@MainActivity.mediaSession = null
+            setPlaying(false)
+        }
+
+        override fun onPlay(session: GeckoSession, mediaSession: MediaSession) = setPlaying(true)
+        override fun onPause(session: GeckoSession, mediaSession: MediaSession) = setPlaying(false)
+        override fun onStop(session: GeckoSession, mediaSession: MediaSession) = setPlaying(false)
+
+        override fun onPositionState(
+            session: GeckoSession, mediaSession: MediaSession, state: MediaSession.PositionState
+        ) {
+            videoPosition = state.position
+        }
+
+        override fun onFullscreen(
+            session: GeckoSession, mediaSession: MediaSession, enabled: Boolean,
+            meta: MediaSession.ElementMetadata?
+        ) {
+            // Use the real video shape for the pop-out window (Android allows 1:2.39 to 2.39:1)
+            if (meta != null && meta.width > 0 && meta.height > 0) {
+                val ratio = meta.width.toDouble() / meta.height
+                if (ratio in 0.42..2.39) {
+                    videoAspect = Rational(meta.width.toInt(), meta.height.toInt())
+                    updatePipParams()
+                }
+            }
+        }
+    }
+
+    private fun setPlaying(playing: Boolean) {
+        isPlaying = playing
+        updatePipParams()
+    }
+
+    private fun isVideoPage() = isWatchPage() || isShortsPage()
+
+    private fun pipParams(): PictureInPictureParams {
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(videoAspect)
+            .setActions(pipActions())
+        if (Build.VERSION.SDK_INT >= 31) {
+            // Android 12+: go to the pop-out automatically (and smoothly) when Home is pressed mid-video
+            builder.setAutoEnterEnabled(isPlaying && isVideoPage())
+            builder.setSeamlessResizeEnabled(true)
+        }
+        return builder.build()
+    }
+
+    private fun updatePipParams() {
+        if (isFinishing || isDestroyed) return
+        try {
+            setPictureInPictureParams(pipParams())
+        } catch (e: IllegalStateException) {
+            Log.w(Gecko.TAG, "Couldn't update pop-out settings: ${e.message}")
+        }
+    }
+
+    /** Android 8-11: no auto-enter, so jump into the pop-out when the user leaves mid-video. */
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT < 31 && isPlaying && isVideoPage()) {
+            try {
+                enterPictureInPictureMode(pipParams())
+            } catch (e: IllegalStateException) {
+                Log.w(Gecko.TAG, "Couldn't open pop-out: ${e.message}")
+            }
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(inPip: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(inPip, newConfig)
+        if (inPip) {
+            pipJustClosed = false
+            swipeIndicator.alpha = 0f
+            // Fill the little window with just the video, not the whole page
+            if (!isFullscreen) {
+                helperPort?.let {
+                    pipFullscreenRequested = true
+                    it.postMessage(JSONObject().put("action", "enterFullscreen"))
+                }
+            }
+        } else {
+            // Either expanded back to the full app (onResume follows) or closed with X (onStop follows)
+            pipJustClosed = true
+            if (isFullscreen && fullscreenForPip) session.exitFullScreen()
+            fullscreenForPip = false
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        pipJustClosed = false
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // The pop-out was closed with its X: stop the video rather than keep playing unseen
+        if (pipJustClosed) {
+            pipJustClosed = false
+            mediaSession?.pause()
+        }
+    }
+
+    // Play / pause / skip buttons inside the pop-out window
+
+    private val pipControlAction by lazy { "$packageName.PIP_CONTROL" }
+
+    private val pipControlReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val media = mediaSession ?: return
+            when (intent.getStringExtra("control")) {
+                "play" -> media.play()
+                "pause" -> media.pause()
+                "rewind" -> seekBy(media, -10.0)
+                "forward" -> seekBy(media, 10.0)
+            }
+        }
+    }
+
+    private fun seekBy(media: MediaSession, seconds: Double) {
+        if (videoPosition >= 0) media.seekTo((videoPosition + seconds).coerceAtLeast(0.0), false)
+        else if (seconds > 0) media.seekForward() else media.seekBackward()
+    }
+
+    private fun registerPipControls() {
+        val filter = IntentFilter(pipControlAction)
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(pipControlReceiver, filter, RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(pipControlReceiver, filter)
+        }
+    }
+
+    private fun pipAction(control: String, icon: Int, label: Int, requestCode: Int): RemoteAction {
+        val intent = Intent(pipControlAction).setPackage(packageName).putExtra("control", control)
+        val pending = PendingIntent.getBroadcast(
+            this, requestCode, intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val title = getString(label)
+        return RemoteAction(Icon.createWithResource(this, icon), title, title, pending)
+    }
+
+    private fun pipActions(): List<RemoteAction> = listOf(
+        pipAction("rewind", R.drawable.ic_pip_rewind, R.string.pip_rewind, 1),
+        if (isPlaying) pipAction("pause", R.drawable.ic_pip_pause, R.string.pip_pause, 2)
+        else pipAction("play", R.drawable.ic_pip_play, R.string.pip_play, 3),
+        pipAction("forward", R.drawable.ic_pip_forward, R.string.pip_forward, 4),
+    )
+
+    override fun onDestroy() {
+        try { unregisterReceiver(pipControlReceiver) } catch (_: IllegalArgumentException) {}
+        super.onDestroy()
+    }
+
     // ---- Pull down at the top of a page to go back ----
 
     private lateinit var swipeIndicator: ImageView
@@ -270,6 +457,7 @@ class MainActivity : Activity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        if (isInPictureInPictureMode) return   // the pop-out window's shape isn't a phone rotation
         val landscape = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
         when {
             // Turned sideways on a video: go full screen
@@ -287,9 +475,17 @@ class MainActivity : Activity() {
         isFullscreen = on
         if (on) {
             fullscreenFromRotation = rotationFullscreenRequested
+            fullscreenForPip = pipFullscreenRequested
             rotationFullscreenRequested = false
+            pipFullscreenRequested = false
         } else {
             fullscreenFromRotation = false
+            fullscreenForPip = false
+        }
+        if (fullscreenForPip || isInPictureInPictureMode) {
+            // Full screen only to fill the pop-out: leave orientation and system bars alone
+            container.requestApplyInsets()
+            return
         }
         // Full screen from the player's button: lock to landscape (the usual YouTube behaviour).
         // Full screen from rotating: leave rotation free so turning the phone upright exits again.
