@@ -1,0 +1,331 @@
+package com.james.ytbrowser
+
+import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.graphics.Insets
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.util.Log
+import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.View
+import android.widget.ImageView
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.widget.FrameLayout
+import android.window.OnBackInvokedDispatcher
+import org.mozilla.geckoview.AllowOrDeny
+import org.mozilla.geckoview.GeckoResult
+import org.mozilla.geckoview.GeckoSession
+import org.mozilla.geckoview.GeckoSessionSettings
+import org.mozilla.geckoview.GeckoView
+import org.mozilla.geckoview.WebExtension
+import org.json.JSONObject
+
+class MainActivity : Activity() {
+
+    companion object {
+        private const val START_URL = "https://m.youtube.com/"
+    }
+
+    private lateinit var container: FrameLayout
+    private lateinit var geckoView: GeckoView
+    private lateinit var session: GeckoSession
+    private var canGoBack = false
+    private var isFullscreen = false
+    private var currentUrl: String? = null
+
+    // Rotate-to-fullscreen state
+    private var helperPort: WebExtension.Port? = null
+    private var rotationFullscreenRequested = false
+    private var fullscreenFromRotation = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        // GeckoView doesn't support padding on itself (its drawing and touch coordinates get out of
+        // step), so it sits inside a plain container and the container takes the system-bar padding.
+        container = FrameLayout(this)
+        geckoView = SwipeBackGeckoView(this).also { it.listener = swipeBackListener }
+        container.addView(
+            geckoView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        addSwipeBackIndicator()
+        setContentView(container)
+        applySystemBarPadding()
+
+        val runtime = Gecko.runtime(this)
+        session = GeckoSession(
+            GeckoSessionSettings.Builder()
+                .userAgentMode(GeckoSessionSettings.USER_AGENT_MODE_MOBILE)
+                .build()
+        )
+        session.navigationDelegate = navigationDelegate
+        session.contentDelegate = contentDelegate
+        session.permissionDelegate = permissionDelegate
+        session.open(runtime)
+        geckoView.setSession(session)
+
+        // uBO updates its toolbar badge (blocked count) on almost every request. With no handler on
+        // this session, every update is still sent to the app and logged as unhandled, which slows
+        // things down. This empty delegate accepts and ignores them (re-attached after uBO updates).
+        Gecko.onUblock { ext ->
+            session.webExtensionController.setActionDelegate(ext, object : WebExtension.ActionDelegate {})
+        }
+
+        // Load YouTube once the helper is connected and uBO has had its chance to install, so the
+        // first page is already ad-blocked and rotate-to-fullscreen works from the start.
+        Gecko.helperReady.then(
+            { helper ->
+                if (helper != null) {
+                    session.webExtensionController.setMessageDelegate(
+                        helper, helperMessageDelegate, Gecko.HELPER_NATIVE_APP
+                    )
+                }
+                Gecko.ublockReady
+            },
+            { GeckoResult.fromValue<WebExtension>(null) }
+        ).accept(
+            { session.loadUri(START_URL) },
+            { session.loadUri(START_URL) }
+        )
+
+        // Android 13+ back handling (needed because targetSdk 36 uses predictive back)
+        if (Build.VERSION.SDK_INT >= 33) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT
+            ) { if (!handleBack()) finish() }
+        }
+    }
+
+    @Deprecated("Used only below Android 13")
+    override fun onBackPressed() {
+        if (!handleBack()) super.onBackPressed()
+    }
+
+    private fun handleBack(): Boolean = when {
+        isFullscreen -> { session.exitFullScreen(); true }
+        canGoBack -> { session.goBack(); true }
+        else -> false
+    }
+
+    // ---- Navigation: keep the app on YouTube ----
+
+    private val navigationDelegate = object : GeckoSession.NavigationDelegate {
+        override fun onCanGoBack(session: GeckoSession, canGoBack: Boolean) {
+            this@MainActivity.canGoBack = canGoBack
+        }
+
+        override fun onLocationChange(
+            session: GeckoSession,
+            url: String?,
+            perms: MutableList<GeckoSession.PermissionDelegate.ContentPermission>,
+            hasUserGesture: Boolean
+        ) {
+            currentUrl = url
+        }
+
+        override fun onLoadRequest(
+            session: GeckoSession,
+            request: GeckoSession.NavigationDelegate.LoadRequest
+        ): GeckoResult<AllowOrDeny> {
+            if (DomainPolicy.isAllowed(request.uri)) return GeckoResult.allow()
+            Log.i(Gecko.TAG, "Blocked navigation to ${request.uri}")
+            openExternally(request.uri)
+            return GeckoResult.deny()
+        }
+
+        // Links that try to open a new window/tab: load them here if allowed, else hand off
+        override fun onNewSession(session: GeckoSession, uri: String): GeckoResult<GeckoSession>? {
+            if (DomainPolicy.isAllowed(uri)) session.loadUri(uri) else openExternally(uri)
+            return null
+        }
+    }
+
+    private fun openExternally(url: String) {
+        val uri = Uri.parse(url)
+        if (uri.scheme != "http" && uri.scheme != "https") return
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, uri))
+        } catch (e: ActivityNotFoundException) {
+            Log.w(Gecko.TAG, "No app to open $url")
+        }
+    }
+
+    // ---- Site permissions: allow what video playback needs, refuse the rest ----
+
+    private val permissionDelegate = object : GeckoSession.PermissionDelegate {
+        override fun onContentPermissionRequest(
+            session: GeckoSession,
+            perm: GeckoSession.PermissionDelegate.ContentPermission
+        ): GeckoResult<Int> {
+            val allow = when (perm.permission) {
+                GeckoSession.PermissionDelegate.PERMISSION_AUTOPLAY_AUDIBLE,
+                GeckoSession.PermissionDelegate.PERMISSION_AUTOPLAY_INAUDIBLE,
+                GeckoSession.PermissionDelegate.PERMISSION_PERSISTENT_STORAGE,
+                GeckoSession.PermissionDelegate.PERMISSION_MEDIA_KEY_SYSTEM_ACCESS -> true
+                else -> false
+            }
+            Log.i(Gecko.TAG, "Permission ${perm.permission} for ${perm.uri}: ${if (allow) "allow" else "deny"}")
+            return GeckoResult.fromValue(
+                if (allow) GeckoSession.PermissionDelegate.ContentPermission.VALUE_ALLOW
+                else GeckoSession.PermissionDelegate.ContentPermission.VALUE_DENY
+            )
+        }
+    }
+
+    // ---- Fullscreen video ----
+
+    private val contentDelegate = object : GeckoSession.ContentDelegate {
+        override fun onFullScreen(session: GeckoSession, fullScreen: Boolean) {
+            setFullscreen(fullScreen)
+        }
+
+        override fun onCrash(session: GeckoSession) {
+            Log.e(Gecko.TAG, "Content process crashed; reloading")
+            session.close()
+            recreate()
+        }
+    }
+
+    // ---- Pull down at the top of a page to go back ----
+
+    private lateinit var swipeIndicator: ImageView
+    private var swipeIndicatorSize = 0
+    private var swipeArmed = false   // pulled far enough; used to vibrate once on crossing
+
+    private fun addSwipeBackIndicator() {
+        val density = resources.displayMetrics.density
+        swipeIndicatorSize = (44 * density).toInt()
+        swipeIndicator = ImageView(this).apply {
+            setImageResource(R.drawable.swipe_back_indicator)
+            alpha = 0f
+            translationY = -swipeIndicatorSize.toFloat()
+            elevation = 6 * density
+            contentDescription = getString(R.string.swipe_back)
+        }
+        container.addView(
+            swipeIndicator,
+            FrameLayout.LayoutParams(swipeIndicatorSize, swipeIndicatorSize, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+        )
+    }
+
+    private fun isShortsPage(): Boolean =
+        currentUrl?.let { Uri.parse(it).path }?.startsWith("/shorts") == true
+
+    private val swipeBackListener = object : SwipeBackGeckoView.Listener {
+        // Not on Shorts (swiping down there goes to the previous Short), not in full screen video,
+        // and only when there's a page to go back to.
+        override fun swipeBackAllowed() = canGoBack && !isFullscreen && !isShortsPage()
+
+        override fun onSwipeBackProgress(progress: Float) {
+            val p = progress.coerceAtMost(1f)
+            val travel = swipeIndicatorSize + 32 * resources.displayMetrics.density
+            swipeIndicator.translationY = -swipeIndicatorSize + p * travel
+            swipeIndicator.alpha = p
+            val armed = progress >= 1f
+            swipeIndicator.scaleX = if (armed) 1.15f else 1f
+            swipeIndicator.scaleY = swipeIndicator.scaleX
+            if (armed && !swipeArmed) {
+                swipeIndicator.performHapticFeedback(
+                    if (Build.VERSION.SDK_INT >= 34) HapticFeedbackConstants.GESTURE_THRESHOLD_ACTIVATE
+                    else HapticFeedbackConstants.VIRTUAL_KEY
+                )
+            }
+            swipeArmed = armed
+        }
+
+        override fun onSwipeBack() {
+            swipeArmed = false
+            if (canGoBack) session.goBack()
+        }
+    }
+
+    // ---- Rotate to full screen ----
+
+    /** Channel to the helper extension's content script on the YouTube page. */
+    private val helperMessageDelegate = object : WebExtension.MessageDelegate {
+        override fun onConnect(port: WebExtension.Port) {
+            helperPort = port
+            port.setDelegate(object : WebExtension.PortDelegate {
+                override fun onDisconnect(port: WebExtension.Port) {
+                    if (helperPort == port) helperPort = null
+                }
+            })
+        }
+    }
+
+    private fun isWatchPage(): Boolean {
+        val path = currentUrl?.let { Uri.parse(it).path } ?: return false
+        return path.startsWith("/watch") || path.startsWith("/live/")
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val landscape = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
+        when {
+            // Turned sideways on a video: go full screen
+            landscape && !isFullscreen && isWatchPage() -> {
+                val port = helperPort ?: return
+                rotationFullscreenRequested = true
+                port.postMessage(JSONObject().put("action", "enterFullscreen"))
+            }
+            // Turned back upright after rotating into full screen: leave it
+            !landscape && isFullscreen && fullscreenFromRotation -> session.exitFullScreen()
+        }
+    }
+
+    private fun setFullscreen(on: Boolean) {
+        isFullscreen = on
+        if (on) {
+            fullscreenFromRotation = rotationFullscreenRequested
+            rotationFullscreenRequested = false
+        } else {
+            fullscreenFromRotation = false
+        }
+        // Full screen from the player's button: lock to landscape (the usual YouTube behaviour).
+        // Full screen from rotating: leave rotation free so turning the phone upright exits again.
+        requestedOrientation =
+            if (on && !fullscreenFromRotation) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+
+        if (Build.VERSION.SDK_INT >= 30) {
+            val controller = window.insetsController ?: return
+            if (on) {
+                controller.hide(WindowInsets.Type.systemBars())
+                controller.systemBarsBehavior =
+                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            } else {
+                controller.show(WindowInsets.Type.systemBars())
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = if (on) {
+                View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+            } else 0
+        }
+        container.requestApplyInsets()
+    }
+
+    /** Android 15+ draws apps edge-to-edge, so keep the page clear of the status and nav bars. */
+    private fun applySystemBarPadding() {
+        container.setOnApplyWindowInsetsListener { v, insets ->
+            if (Build.VERSION.SDK_INT >= 30) {
+                val bars = if (isFullscreen) Insets.NONE else insets.getInsets(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+                )
+                v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            }
+            insets
+        }
+    }
+}

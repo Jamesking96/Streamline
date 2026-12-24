@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">YT Browser</string>
+    <string name="ublock_settings">uBlock Origin settings</string>
+    <string name="ublock_settings_short">uBlock settings</string>
+    <string name="swipe_back">Release to go back</string>
+    <string name="ublock_not_ready">uBlock Origin is still starting up - try again in a moment</string>
+</resources>

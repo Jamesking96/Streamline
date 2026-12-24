@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Single-colour version for Android 13+ themed icons: shield with the play triangle cut out. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M54,25 L79,33.5 L79,51 C79,66.5 68.5,78.5 54,84 C39.5,78.5 29,66.5 29,51 L29,33.5 Z M48.5,42.2 C48.5,40.6 50.2,39.6 51.6,40.4 L65.4,48.6 C66.8,49.4 66.8,51.4 65.4,52.2 L51.6,60.4 C50.2,61.2 48.5,60.2 48.5,58.6 Z" />
+</vector>

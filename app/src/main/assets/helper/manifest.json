@@ -1,0 +1,17 @@
+{
+  "manifest_version": 2,
+  "name": "YT Browser helper",
+  "version": "1.0",
+  "description": "Lets the YT Browser app control the YouTube page (e.g. full screen on rotate).",
+  "browser_specific_settings": {
+    "gecko": { "id": "helper@ytbrowser.james" }
+  },
+  "content_scripts": [
+    {
+      "matches": ["*://*.youtube.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "permissions": ["nativeMessaging", "nativeMessagingFromContent", "geckoViewAddons"]
+}

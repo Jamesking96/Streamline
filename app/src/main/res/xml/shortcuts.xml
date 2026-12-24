@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:enabled="true"
+        android:icon="@android:drawable/ic_menu_preferences"
+        android:shortcutId="ublock_settings"
+        android:shortcutLongLabel="@string/ublock_settings"
+        android:shortcutShortLabel="@string/ublock_settings_short">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetClass="com.james.ytbrowser.UBlockSettingsActivity"
+            android:targetPackage="com.james.ytbrowser" />
+    </shortcut>
+</shortcuts>
