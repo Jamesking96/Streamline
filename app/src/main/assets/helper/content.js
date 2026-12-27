@@ -52,8 +52,18 @@
 // page's data, so they're removed from that data before the page draws them (the same way uBO
 // cleans the normal site), rather than hidden afterwards where the remote could still land on them.
 (function removeTvAds() {
+  // The phone site is covered by uBlock Origin; only the TV interface needs this
+  if (!location.pathname.startsWith("/tv")) return;
   const AD_HINT = /adSlotRenderer|adPlacements|playerAds|adSlots/;
   const DROP_KEYS = ["adPlacements", "adSlots", "playerAds"];
+
+  // How much time this costs, reported once to the app's log (to keep an eye on TV speed)
+  const cost = { parses: 0, cleaned: 0, ms: 0, worst: 0 };
+  setTimeout(() => {
+    if (port) port.postMessage({ type: "log", text:
+      `TV ad removal: ${cost.cleaned} of ${cost.parses} responses cleaned, ` +
+      `${Math.round(cost.ms)} ms in total, slowest ${Math.round(cost.worst)} ms` });
+  }, 45000);
 
   // Works on the page's own objects (not through the content script's safety wrapper)
   function prune(node, depth) {
@@ -71,9 +81,15 @@
   }
 
   function clean(result, text) {
+    cost.parses++;
     try {
-      if (typeof text === "string" && !AD_HINT.test(text)) return;
+      if (typeof text === "string" && (text.length < 200 || !AD_HINT.test(text))) return;
+      const t0 = performance.now();
       prune(XPCNativeWrapper.unwrap(result), 0);
+      const ms = performance.now() - t0;
+      cost.cleaned++;
+      cost.ms += ms;
+      cost.worst = Math.max(cost.worst, ms);
     } catch (e) { /* never break the page */ }
   }
 
@@ -123,6 +139,7 @@ function connect() {
         Object.keys((msg.data && msg.data.pages) || {}).length + " pages" });
     }
     else if (msg.action === "export") port.postMessage({ type: "export", data: tvNav.exportPage() });
+    else if (msg.action === "debug") tvNav.setDebug(true);
   });
   tvNav.setPress((key) => { if (port) port.postMessage({ type: "press", key }); });
   tvNav.setLog((text) => { if (port) port.postMessage({ type: "log", text }); });

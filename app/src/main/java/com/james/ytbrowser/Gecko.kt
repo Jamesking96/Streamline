@@ -148,6 +148,10 @@ object Gecko {
             """
             prefs:
               full-screen-api.allow-trusted-requests-only: false
+              # Memory (TVs have little): the app only ever shows one page, so don't keep a spare
+              # page process ready for new tabs, or old pages in memory for the back button.
+              dom.ipc.processPrelaunch.enabled: false
+              browser.sessionhistory.max_total_viewers: 0
             """.trimIndent() + "\n"
         )
         return file.absolutePath

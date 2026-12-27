@@ -157,7 +157,12 @@ const tvNav = (() => {
 
   // ---- Following connections -------------------------------------------------------------
 
+  // Only YouTube's TV interface (youtube.com/tv); the phone site gets none of this.
+  const ON_TV = location.pathname.startsWith("/tv");
+
   let nav = null;          // tv_navigation.json
+  let usesLast = false;    // any connection lands on "last", so focus has to be tracked
+  let debug = false;       // log every key press to the app (development only)
   let pressKey = null;     // (key) => asks the app to press a remote key: up/down/left/right/back
   let seeking = false;     // true while we're pressing keys ourselves
   const lastItem = {};     // zone id -> item id last focused, for "land": "last"
@@ -250,13 +255,16 @@ const tvNav = (() => {
     if (seeking || !nav || !pressKey) return;
     const key = KEYS[e.key];
     if (!key) return;
+    // Cheap checks first: most presses are on pages with no connections, and then the page
+    // mustn't be measured at all (measuring forces a layout on every press, which is slow on a TV).
     const page = pageId();
     if (!page) return;
+    const links = linksFor(page);
+    if (!Object.keys(links).length) return;
     const zs = zones();
     const here = locate(zs);
-    log(`key ${key} on ${page}: ` + (here ? here.zone.id + (here.item ? "/" + here.item.id : "") : "focus not in a zone"));
+    if (debug) log(`key ${key} on ${page}: ` + (here ? here.zone.id + (here.item ? "/" + here.item.id : "") : "focus not in a zone"));
     if (!here) return;
-    const links = linksFor(page);
 
     // 1. The item's own link. 2./3. Move inside the zone first, else the zone's link.
     let link = here.item ? links[here.zone.id + "/" + here.item.id]?.[key] : null;
@@ -275,23 +283,36 @@ const tvNav = (() => {
       return;
     }
     const target = resolve(link.to, link.land || "nearest", zs);
-    if (!target) { log(`  link to ${link.to}: not on this page`); return; }
+    if (!target) { if (debug) log(`  link to ${link.to}: not on this page`); return; }
     e.preventDefault(); e.stopImmediatePropagation();
-    log(`  following link to ${link.to}`);
-    seek(target, key === "back" ? null : key).then((ok) => log(`  ${ok ? "arrived" : "couldn't reach"} ${link.to}`));
+    if (debug) log(`  following link to ${link.to}`);
+    seek(target, key === "back" ? null : key).then((ok) => { if (debug) log(`  ${ok ? "arrived" : "couldn't reach"} ${link.to}`); });
   }
 
-  window.addEventListener("keydown", onKey, true);
+  // Remember the last item used in each zone (for "land": "last"). Only when a connection needs
+  // it, and after the move has been drawn rather than in the middle of it.
+  let focusTimer = 0;
+  function onFocus() {
+    if (!usesLast || seeking) return;
+    clearTimeout(focusTimer);
+    focusTimer = setTimeout(() => {
+      const here = locate(zones());
+      if (here && here.item) lastItem[here.zone.id] = here.item.id;
+    }, 250);
+  }
 
-  // Remember the last item used in each zone (for "land": "last")
-  document.addEventListener("focusin", () => {
-    const here = locate(zones());
-    if (here && here.item) lastItem[here.zone.id] = here.item.id;
-  }, true);
+  if (ON_TV) {
+    window.addEventListener("keydown", onKey, true);
+    document.addEventListener("focusin", onFocus, true);
+  }
 
   return {
     exportPage,
-    setNav(data) { nav = data; },
+    setNav(data) {
+      nav = data;
+      usesLast = JSON.stringify(data || {}).includes('"land":"last"');
+    },
+    setDebug(on) { debug = !!on; },
     setPress(fn) { pressKey = fn; },
     setLog(fn) { log = fn; },
   };
