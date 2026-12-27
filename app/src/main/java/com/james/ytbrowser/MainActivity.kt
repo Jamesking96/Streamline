@@ -445,6 +445,12 @@ class MainActivity : Activity() {
 
     private fun setPlaying(playing: Boolean) {
         if (isPlaying != playing) Log.i(Gecko.TAG, "Playback ${if (playing) "started" else "stopped"} on $currentUrl")
+        // Something started playing while the app is off the screen (e.g. YouTube autoplaying the
+        // next video): stop it straight away
+        if (playing && offScreen && !isInPictureInPictureMode) {
+            Log.i(Gecko.TAG, "Playback started while off the screen: pausing")
+            mediaSession?.pause()
+        }
         isPlaying = playing
         // Keep the screen on (and the TV's screensaver off) while a video plays
         if (playing) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -515,13 +521,28 @@ class MainActivity : Activity() {
         if (!isInPictureInPictureMode) sendPipLayout(false)
     }
 
+    private var offScreen = false   // stopped and not in the pop-out: nothing should play
+
+    override fun onStart() {
+        super.onStart()
+        if (offScreen) {
+            offScreen = false
+            session.setActive(true)
+        }
+    }
+
     override fun onStop() {
         super.onStop()
         // The app is off the screen: closed, Home pressed on a TV, another app opened, the pop-out
-        // closed with its X, or the screen turned off. Don't keep playing unseen. (Going into the
-        // pop-out window doesn't stop the app, so the video carries on there.)
+        // closed with its X, or the screen turned off. Don't keep playing unseen, and put the page
+        // to sleep so YouTube stops working in the background. (Going into the pop-out window
+        // doesn't stop the app, so the video carries on there.)
         pipJustClosed = false
-        if (!isInPictureInPictureMode && !isChangingConfigurations) pausePlayback()
+        if (!isInPictureInPictureMode && !isChangingConfigurations) {
+            offScreen = true
+            pausePlayback()
+            session.setActive(false)
+        }
     }
 
     private fun pausePlayback() {

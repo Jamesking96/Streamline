@@ -8,6 +8,9 @@
 
 // ---- 1. Always visible ----
 (function keepPageVisible() {
+  // Only the phone needs this (for the pop-out window). On a TV, YouTube must know when the app is
+  // off the screen, or it carries on (autoplaying the next video) behind the TV's home screen.
+  if (location.pathname.startsWith("/tv")) return;
   try {
     const page = document.wrappedJSObject;
     const define = (name, value) =>
