@@ -118,6 +118,50 @@
   }
 })();
 
+// ---- Remote speed (TV) ----
+// Times each arrow press: until YouTube moves its highlight, and until that's on the screen.
+// The app asks for the numbers with the "latency" action (development).
+const remoteSpeed = (() => {
+  const samples = [];
+  let pressAt = 0;
+  if (location.pathname.startsWith("/tv")) {
+    window.addEventListener("keydown", (e) => {
+      if (e.key.startsWith("Arrow")) pressAt = performance.now();
+    }, true);
+    document.addEventListener("focusin", () => {
+      if (!pressAt) return;
+      const t0 = pressAt, focused = performance.now();
+      pressAt = 0;
+      // Two animation frames later the change has been drawn; then count the frames drawn in the
+      // next half second, while YouTube slides the row along (60 per second is smooth)
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        const drawn = performance.now();
+        let frames = 0;
+        const count = () => {
+          frames++;
+          if (performance.now() - drawn < 500) requestAnimationFrame(count);
+          else {
+            samples.push([focused - t0, drawn - t0, frames * 1000 / (performance.now() - drawn)]);
+            if (samples.length > 200) samples.shift();
+          }
+        };
+        requestAnimationFrame(count);
+      }));
+    }, true);
+  }
+  return {
+    report() {
+      if (!samples.length) return "remote speed: no presses timed yet";
+      const avg = (i) => Math.round(samples.reduce((s, x) => s + x[i], 0) / samples.length);
+      const worst = Math.round(Math.max(...samples.map((x) => x[1])));
+      const text = `remote speed: ${samples.length} presses, highlight moved after ${avg(0)} ms, ` +
+        `on screen after ${avg(1)} ms (slowest ${worst} ms), ${avg(2)} frames a second while moving`;
+      samples.length = 0;
+      return text;
+    },
+  };
+})();
+
 // ---- 2. Channel to the app ----
 let port = null;
 let retries = 0;
@@ -143,6 +187,7 @@ function connect() {
     }
     else if (msg.action === "export") port.postMessage({ type: "export", data: tvNav.exportPage() });
     else if (msg.action === "debug") tvNav.setDebug(true);
+    else if (msg.action === "latency") port.postMessage({ type: "log", text: remoteSpeed.report() });
   });
   tvNav.setPress((key) => { if (port) port.postMessage({ type: "press", key }); });
   tvNav.setLog((text) => { if (port) port.postMessage({ type: "log", text }); });
