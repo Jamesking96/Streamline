@@ -71,9 +71,11 @@ class MainActivity : Activity() {
             )
         )
         addSwipeBackIndicator()
+        showLoadingScreen()
         setContentView(container)
         applySystemBarPadding()
 
+        Gecko.onStatus(statusListener)
         val runtime = Gecko.runtime(this)
         session = GeckoSession(
             if (isTv) {
@@ -93,6 +95,7 @@ class MainActivity : Activity() {
         session.contentDelegate = contentDelegate
         session.permissionDelegate = permissionDelegate
         session.mediaSessionDelegate = mediaDelegate
+        session.progressDelegate = progressDelegate
         session.open(runtime)
         registerPipControls()
         geckoView.setSession(session)
@@ -113,12 +116,13 @@ class MainActivity : Activity() {
                         helper, helperMessageDelegate, Gecko.HELPER_NATIVE_APP
                     )
                 }
+                loading?.setProgress(30)
                 Gecko.ublockReady
             },
             { GeckoResult.fromValue<WebExtension>(null) }
         ).accept(
-            { session.loadUri(startUrl(intent)) },
-            { session.loadUri(startUrl(intent)) }
+            { loadStartPage() },
+            { loadStartPage() }
         )
 
         // Android 13+ back handling (needed because targetSdk 36 uses predictive back)
@@ -134,6 +138,110 @@ class MainActivity : Activity() {
         }
     }
 
+    // ---- Loading screen ----
+    //
+    // Covers the page from launch until YouTube's first page has loaded. The bar moves through the
+    // startup steps (browser engine 10%, helper 30%, ad blocker 45%) and then follows the page load.
+
+    private var loading: LoadingScreen? = null
+    private var startPageRequested = false
+    private val loadTimers = android.os.Handler(android.os.Looper.getMainLooper())
+
+    private val statusListener: (Gecko.Status, String) -> Unit = { kind, text ->
+        val screen = loading
+        when {
+            screen != null && kind == Gecko.Status.STEP -> {
+                screen.setStep(text)
+                if (text.startsWith("Starting the browser")) screen.setProgress(10)
+            }
+            screen != null -> screen.addNotice(kind, text)
+            // Notices that arrive once YouTube is already showing (e.g. an update downloaded later)
+            kind != Gecko.Status.STEP -> android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun showLoadingScreen() {
+        val screen = LoadingScreen(this, isTv) { retryStartPage() }
+        container.addView(
+            screen,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+        )
+        screen.setProgress(5)
+        screen.requestFocus()
+        loading = screen
+    }
+
+    private fun loadStartPage() {
+        if (startPageRequested) return
+        startPageRequested = true
+        loading?.apply { setProgress(45); setStep("Opening YouTube") }
+        startLoadTimers()
+        session.loadUri(startUrl(intent))
+    }
+
+    private fun retryStartPage() {
+        loading?.apply { clearError(45); setStep("Opening YouTube") }
+        startLoadTimers()
+        session.loadUri(startUrl(intent))
+    }
+
+    /** A gentle note if it's slow, and an error with Retry if it never finishes. */
+    private fun startLoadTimers() {
+        loadTimers.removeCallbacksAndMessages(null)
+        loadTimers.postDelayed({
+            loading?.addNotice(Gecko.Status.WARNING, "This is taking longer than usual…")
+        }, if (isTv) 45_000L else 25_000L)
+        loadTimers.postDelayed({
+            loading?.showError(
+                "YouTube is taking too long to load",
+                "The connection may be slow. Check the internet connection, then try again."
+            )
+        }, 120_000L)
+    }
+
+    private fun startPageLoaded() {
+        val screen = loading ?: return
+        if (screen.hasError) return
+        loadTimers.removeCallbacksAndMessages(null)
+        loading = null
+        screen.setProgress(100)
+        screen.setStep("Ready")
+        // Leave update notices or warnings up for a moment so they can be read
+        val hold = if (screen.noticeCount > 0) 3000L else 250L
+        loadTimers.postDelayed({
+            screen.dismiss()
+            geckoView.requestFocus()
+        }, hold)
+    }
+
+    private fun showLoadError(error: org.mozilla.geckoview.WebRequestError) {
+        val screen = loading ?: return
+        loadTimers.removeCallbacksAndMessages(null)
+        val device = if (isTv) "TV" else "phone"
+        val (title, detail) = when {
+            error.code == org.mozilla.geckoview.WebRequestError.ERROR_UNKNOWN_HOST ||
+                error.code == org.mozilla.geckoview.WebRequestError.ERROR_OFFLINE ||
+                error.category == org.mozilla.geckoview.WebRequestError.ERROR_CATEGORY_NETWORK ->
+                "Can't reach YouTube" to "Check that this $device is connected to the internet, then try again."
+            error.category == org.mozilla.geckoview.WebRequestError.ERROR_CATEGORY_SECURITY ->
+                "Couldn't connect to YouTube securely" to
+                    "The $device's date and time may be wrong, or this network may be blocking YouTube."
+            else -> "YouTube didn't load" to "Something went wrong (error ${error.code}). Try again in a moment."
+        }
+        Log.w(Gecko.TAG, "Start page failed: ${error.category}/${error.code}")
+        screen.showError(title, detail)
+    }
+
+    private val progressDelegate = object : GeckoSession.ProgressDelegate {
+        override fun onProgressChange(session: GeckoSession, progress: Int) {
+            if (startPageRequested) loading?.setProgress(45 + progress * 50 / 100)
+        }
+
+        override fun onPageStop(session: GeckoSession, success: Boolean) {
+            if (startPageRequested && success) startPageLoaded()
+        }
+    }
+
     /** A YouTube link passed in the launch intent (e.g. `adb shell am start ... -d <url>`), else the home page. */
     private fun startUrl(intent: Intent?): String =
         intent?.dataString?.takeIf { DomainPolicy.isAllowed(it) && it.startsWith("https://") }
@@ -145,6 +253,11 @@ class MainActivity : Activity() {
      * closes the window, which closes the app (onCloseRequest).
      */
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // Back while the loading screen is up leaves the app
+        if (isTv && loading != null && event.keyCode == KeyEvent.KEYCODE_BACK) {
+            if (event.action == KeyEvent.ACTION_UP) finish()
+            return true
+        }
         if (isTv && event.keyCode == KeyEvent.KEYCODE_BACK && !isInPictureInPictureMode) {
             geckoView.dispatchKeyEvent(
                 KeyEvent(
@@ -213,6 +326,16 @@ class MainActivity : Activity() {
             Log.i(Gecko.TAG, "Blocked navigation to ${request.uri}")
             openExternally(request.uri)
             return GeckoResult.deny()
+        }
+
+        // The first page failed: show why on the loading screen, with Retry
+        override fun onLoadError(
+            session: GeckoSession,
+            uri: String?,
+            error: org.mozilla.geckoview.WebRequestError
+        ): GeckoResult<String>? {
+            if (loading != null) showLoadError(error)
+            return null
         }
 
         // Links that try to open a new window/tab: load them here if allowed, else hand off
@@ -456,6 +579,8 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         try { unregisterReceiver(pipControlReceiver) } catch (_: IllegalArgumentException) {}
+        Gecko.removeStatusListener(statusListener)
+        loadTimers.removeCallbacksAndMessages(null)
         // The app is closing (Back out of it, YouTube's Exit, or closed from the recent apps):
         // shut the page down so nothing keeps playing in the background.
         if (!isChangingConfigurations) {

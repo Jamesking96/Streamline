@@ -56,9 +56,34 @@ object Gecko {
         ublock?.let(listener)
     }
 
+    // ---- Startup status, shown on the loading screen ----
+
+    enum class Status { STEP, UPDATE, WARNING }
+
+    private val statusListeners = mutableListOf<(Status, String) -> Unit>()
+    private val notices = mutableListOf<Pair<Status, String>>()   // updates and warnings so far
+
+    /** Listen for startup steps, update notices and problems. Past notices are replayed. Main thread. */
+    fun onStatus(listener: (Status, String) -> Unit) {
+        statusListeners += listener
+        notices.forEach { listener(it.first, it.second) }
+    }
+
+    fun removeStatusListener(listener: (Status, String) -> Unit) {
+        statusListeners -= listener
+    }
+
+    private fun status(kind: Status, text: String) {
+        main.post {
+            if (kind != Status.STEP) notices += kind to text
+            statusListeners.toList().forEach { it(kind, text) }
+        }
+    }
+
     fun runtime(context: Context): GeckoRuntime {
         runtime?.let { return it }
         val app = context.applicationContext
+        status(Status.STEP, "Starting the browser engine")
 
         val settings = GeckoRuntimeSettings.Builder()
             // Forwarding every web console message to logcat costs time on busy pages like YouTube
@@ -90,18 +115,26 @@ object Gecko {
         }
 
         helperReady = rt.webExtensionController.ensureBuiltIn(HELPER_URI, HELPER_ID)
-        helperReady.accept(null) { err -> Log.e(TAG, "Helper extension failed to install", err) }
+        helperReady.accept(null) { err ->
+            Log.e(TAG, "Helper extension failed to install", err)
+            status(Status.WARNING, "Some extras (TV remote shortcuts, pop-out sizing) couldn't start")
+        }
 
         ublockReady = setUpUblock(app, rt)
         ublockReady.accept(
             { ext ->
                 if (ext == null) return@accept
                 Log.i(TAG, "uBlock Origin ready: ${ext.metaData.version}")
+                status(Status.STEP, "Ad blocker ready")
                 publishUblock(ext)
                 checkForUblockUpdate(rt, ext)
             },
-            { err -> Log.e(TAG, "uBlock Origin failed to install", err) }
+            { err ->
+                Log.e(TAG, "uBlock Origin failed to install", err)
+                status(Status.WARNING, "The ad blocker couldn't start, so ads may show. Restart Streamline to try again.")
+            }
         )
+        checkForAppUpdate(app)
         return rt
     }
 
@@ -128,7 +161,10 @@ object Gecko {
             val existing = list?.firstOrNull { it.id == UBO_ID }
             when {
                 // Already installed as an updatable extension - keep it (it may be newer than the bundled copy)
-                existing != null && !existing.isBuiltIn -> GeckoResult.fromValue(existing)
+                existing != null && !existing.isBuiltIn -> {
+                    status(Status.STEP, "Starting the ad blocker")
+                    GeckoResult.fromValue(existing)
+                }
                 // Older app versions bundled uBO as a built-in, which can't be updated. Replace it.
                 existing != null -> controller.uninstall(existing).then { installBundledUblock(context, rt) }
                 else -> installBundledUblock(context, rt)
@@ -142,6 +178,7 @@ object Gecko {
             file.outputStream().use { input.copyTo(it) }
         }
         Log.i(TAG, "Installing bundled uBlock Origin")
+        status(Status.STEP, "Setting up the ad blocker (first start, this takes a little longer)")
         return rt.webExtensionController.install(file.toURI().toString())
     }
 
@@ -172,9 +209,16 @@ object Gecko {
                     return@thread
                 }
                 Log.i(TAG, "Updating uBlock Origin $installed -> $latest")
+                status(Status.UPDATE, "Ad blocker update found ($installed → ${latest.trimStart('v')}), downloading")
                 main.post {
                     rt.webExtensionController.install(xpiUrl).accept(
-                        { ext -> if (ext != null) { Log.i(TAG, "uBlock Origin updated to ${ext.metaData.version}"); publishUblock(ext) } },
+                        { ext ->
+                            if (ext != null) {
+                                Log.i(TAG, "uBlock Origin updated to ${ext.metaData.version}")
+                                status(Status.UPDATE, "Ad blocker updated to ${ext.metaData.version}")
+                                publishUblock(ext)
+                            }
+                        },
                         { err ->
                             // uBO deliberately postpones updates while it's running so it doesn't
                             // reload mid-browsing; Gecko then applies the update on the next app start.
@@ -182,14 +226,48 @@ object Gecko {
                                 err.code == WebExtension.InstallException.ErrorCodes.ERROR_POSTPONED
                             ) {
                                 Log.i(TAG, "uBlock Origin $latest downloaded; it will be applied next time the app starts")
+                                status(Status.UPDATE, "Ad blocker ${latest.trimStart('v')} is downloaded and will be used next time you open Streamline")
                             } else {
                                 Log.e(TAG, "uBlock Origin update failed", err)
+                                status(Status.WARNING, "The ad blocker update couldn't be installed; the current version is still working")
                             }
                         }
                     )
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Couldn't check for uBlock Origin updates: ${e.message}")
+                status(Status.WARNING, "Couldn't check for ad blocker updates (is the internet connected?)")
+            }
+        }
+    }
+
+    // ---- Streamline's own updates ----
+
+    private const val APP_RELEASES_API = "https://api.github.com/repos/Jamesking96/Streamline/releases/latest"
+
+    /**
+     * Says so on the loading screen if a newer Streamline has been published as a GitHub release.
+     * Quiet if there are no releases, the repository isn't public, or there's no internet.
+     */
+    private fun checkForAppUpdate(context: Context) {
+        val installed = try {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: return
+        } catch (e: Exception) { return }
+        thread(name = "app-update-check") {
+            try {
+                val conn = URL(APP_RELEASES_API).openConnection() as HttpURLConnection
+                conn.connectTimeout = 10_000
+                conn.readTimeout = 10_000
+                conn.setRequestProperty("Accept", "application/vnd.github+json")
+                if (conn.responseCode != 200) { conn.disconnect(); return@thread }
+                val latest = conn.inputStream.bufferedReader().use { JSONObject(it.readText()) }.getString("tag_name")
+                conn.disconnect()
+                if (isNewer(latest, installed)) {
+                    Log.i(TAG, "Streamline $latest is available (installed $installed)")
+                    status(Status.UPDATE, "Streamline ${latest.trimStart('v')} is available on GitHub (you have $installed)")
+                }
+            } catch (e: Exception) {
+                Log.i(TAG, "Couldn't check for Streamline updates: ${e.message}")
             }
         }
     }
