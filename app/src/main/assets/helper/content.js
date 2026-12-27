@@ -116,7 +116,16 @@ function connect() {
     else if (msg.action === "pipEnter") pipEnter();
     else if (msg.action === "pipExit") pipExit();
     else if (msg.action === "probe") probe();
+    // TV Navigation Designer: the connections, and describing the open page
+    else if (msg.action === "nav") {
+      tvNav.setNav(msg.data);
+      port.postMessage({ type: "log", text: "TV connections loaded: " +
+        Object.keys((msg.data && msg.data.pages) || {}).length + " pages" });
+    }
+    else if (msg.action === "export") port.postMessage({ type: "export", data: tvNav.exportPage() });
   });
+  tvNav.setPress((key) => { if (port) port.postMessage({ type: "press", key }); });
+  tvNav.setLog((text) => { if (port) port.postMessage({ type: "log", text }); });
   port.onDisconnect.addListener(() => {
     port = null;
     scheduleReconnect();

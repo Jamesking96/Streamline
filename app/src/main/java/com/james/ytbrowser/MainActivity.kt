@@ -125,7 +125,12 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 33) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(
                 OnBackInvokedDispatcher.PRIORITY_DEFAULT
-            ) { if (!handleBack()) finish() }
+            ) {
+                // On a TV, Back already went to YouTube's page as Escape (dispatchKeyEvent), and
+                // YouTube asks before leaving; never close the app here as well.
+                if (isTv) return@registerOnBackInvokedCallback
+                if (!handleBack()) finish()
+            }
         }
     }
 
@@ -155,6 +160,12 @@ class MainActivity : Activity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         // Development: `adb shell am start -n com.james.ytbrowser/.MainActivity --ez probe true`
+        // Development: try TV connections without a rebuild: --es navB64 <tv-nav/1 JSON, base64>
+        intent.getStringExtra("navB64")?.let { b64 ->
+            val json = String(android.util.Base64.decode(b64, android.util.Base64.DEFAULT))
+            helperPort?.postMessage(JSONObject().put("action", "nav").put("data", JSONObject(json)))
+            return
+        }
         intent.getStringExtra("helper")?.let { action ->
             helperPort?.postMessage(JSONObject().put("action", action))
             return
@@ -383,11 +394,16 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         super.onStop()
-        // The pop-out was closed with its X: stop the video rather than keep playing unseen
-        if (pipJustClosed) {
-            pipJustClosed = false
-            mediaSession?.pause()
-        }
+        // The app is off the screen: closed, Home pressed on a TV, another app opened, the pop-out
+        // closed with its X, or the screen turned off. Don't keep playing unseen. (Going into the
+        // pop-out window doesn't stop the app, so the video carries on there.)
+        pipJustClosed = false
+        if (!isInPictureInPictureMode && !isChangingConfigurations) pausePlayback()
+    }
+
+    private fun pausePlayback() {
+        if (isPlaying) Log.i(Gecko.TAG, "App left the screen: pausing")
+        mediaSession?.pause()
     }
 
     // Play / pause / skip buttons inside the pop-out window
@@ -440,6 +456,12 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         try { unregisterReceiver(pipControlReceiver) } catch (_: IllegalArgumentException) {}
+        // The app is closing (Back out of it, YouTube's Exit, or closed from the recent apps):
+        // shut the page down so nothing keeps playing in the background.
+        if (!isChangingConfigurations) {
+            mediaSession?.pause()
+            session.close()
+        }
         super.onDestroy()
     }
 
@@ -502,6 +524,10 @@ class MainActivity : Activity() {
     private val helperMessageDelegate = object : WebExtension.MessageDelegate {
         override fun onConnect(port: WebExtension.Port) {
             helperPort = port
+            // On a TV, hand the page the connections made in the TV Navigation Designer
+            if (isTv) TvNavigation.load(this@MainActivity)?.let {
+                port.postMessage(JSONObject().put("action", "nav").put("data", it))
+            }
             port.setDelegate(object : WebExtension.PortDelegate {
                 override fun onPortMessage(message: Any, port: WebExtension.Port) {
                     // The page reports the video's size so the pop-out window matches its shape
@@ -512,6 +538,14 @@ class MainActivity : Activity() {
                     }
                     if (msg.optString("type") == "probe") {
                         msg.optString("text").lines().forEach { Log.i(Gecko.TAG, "probe: $it") }
+                        return
+                    }
+                    if (msg.optString("type") == "press") {   // following a TV connection
+                        TvNavigation.press(geckoView, msg.optString("key"))
+                        return
+                    }
+                    if (msg.optString("type") == "export") {   // a page for the TV Navigation Designer
+                        TvNavigation.saveExport(this@MainActivity, msg.optJSONObject("data"))
                         return
                     }
                     if (msg.optString("type") != "videoSize") return
