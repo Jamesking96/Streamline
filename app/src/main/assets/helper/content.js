@@ -46,6 +46,59 @@
   }
 })();
 
+// ---- Ads in YouTube's TV interface ----
+// uBlock Origin's lists don't cover youtube.com/tv: its home page has a "Sponsored" banner that
+// plays a video, and ad tiles mixed into the rows. They arrive as "adSlotRenderer" items in the
+// page's data, so they're removed from that data before the page draws them (the same way uBO
+// cleans the normal site), rather than hidden afterwards where the remote could still land on them.
+(function removeTvAds() {
+  const AD_HINT = /adSlotRenderer|adPlacements|playerAds|adSlots/;
+  const DROP_KEYS = ["adPlacements", "adSlots", "playerAds"];
+
+  // Works on the page's own objects (not through the content script's safety wrapper)
+  function prune(node, depth) {
+    if (!node || typeof node !== "object" || depth > 40) return;
+    if (Array.isArray(node)) {
+      for (let i = node.length - 1; i >= 0; i--) {
+        const v = node[i];
+        if (v && typeof v === "object" && !Array.isArray(v) && "adSlotRenderer" in v) node.splice(i, 1);
+        else prune(v, depth + 1);
+      }
+      return;
+    }
+    for (const k of DROP_KEYS) if (k in node) delete node[k];
+    for (const k in node) prune(node[k], depth + 1);
+  }
+
+  function clean(result, text) {
+    try {
+      if (typeof text === "string" && !AD_HINT.test(text)) return;
+      prune(XPCNativeWrapper.unwrap(result), 0);
+    } catch (e) { /* never break the page */ }
+  }
+
+  try {
+    const pageJSON = window.wrappedJSObject.JSON;
+    const origParse = pageJSON.parse;
+    exportFunction(function (text, reviver) {
+      const result = origParse.call(pageJSON, text, reviver);
+      clean(result, text);
+      return result;
+    }, pageJSON, { defineAs: "parse" });
+
+    const respProto = window.wrappedJSObject.Response.prototype;
+    const origJson = respProto.json;
+    exportFunction(function () {
+      return origJson.call(this).then(exportFunction((data) => {
+        clean(data, null);
+        return data;
+      }, window));
+    }, respProto, { defineAs: "json" });
+  } catch (e) {
+    console.warn("Streamline: couldn't set up TV ad removal", e);
+  }
+})();
+
 // ---- 2. Channel to the app ----
 let port = null;
 let retries = 0;
@@ -62,6 +115,7 @@ function connect() {
     if (msg.action === "enterFullscreen") enterFullscreen();
     else if (msg.action === "pipEnter") pipEnter();
     else if (msg.action === "pipExit") pipExit();
+    else if (msg.action === "probe") probe();
   });
   port.onDisconnect.addListener(() => {
     port = null;
@@ -153,6 +207,34 @@ function pipExit() {
   for (const el of document.querySelectorAll(".streamline-pip-video, .streamline-pip-ancestor")) {
     el.classList.remove("streamline-pip-video", "streamline-pip-ancestor");
   }
+}
+
+// ---- Development: describe the page's structure ----
+function describe(el) {
+  if (!el) return "none";
+  const r = el.getBoundingClientRect();
+  const cls = (el.className && el.className.baseVal === undefined ? String(el.className) : "").split(" ").slice(0, 3).join(".");
+  return `${el.tagName.toLowerCase()}${el.id ? "#" + el.id : ""}${cls ? "." + cls : ""} [${Math.round(r.x)},${Math.round(r.y)},${Math.round(r.width)},${Math.round(r.height)}]`;
+}
+
+function probe() {
+  const lines = [];
+  lines.push("url " + location.href + " viewport " + innerWidth + "x" + innerHeight);
+  lines.push("active " + describe(document.activeElement));
+  const walk = (el, depth) => {
+    if (depth > 9 || lines.length > 160) return;
+    for (const c of el.children) {
+      const tag = c.tagName.toLowerCase();
+      const r = c.getBoundingClientRect();
+      if (tag.startsWith("ytlr-") && r.width > 0 && r.height > 0) {
+        lines.push("  ".repeat(depth) + describe(c) + (c.getAttribute("tabindex") !== null ? " tabindex" : "") +
+          (c === document.activeElement ? " ACTIVE" : ""));
+      }
+      walk(c, depth + (tag.startsWith("ytlr-") ? 1 : 0));
+    }
+  };
+  walk(document.body, 0);
+  if (port) port.postMessage({ type: "probe", text: lines.join("\n") });
 }
 
 // ---- 3. Video size for the pop-out shape ----

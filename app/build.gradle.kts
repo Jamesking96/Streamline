@@ -27,12 +27,12 @@ android {
     }
 
     // One APK per CPU type instead of one huge APK carrying GeckoView for all of them.
-    // arm64-v8a = real phones and most TVs, x86_64 = the emulator.
+    // arm64-v8a = phones, armeabi-v7a = 32-bit TVs (e.g. the Sony BRAVIA), x86_64 = emulators (GeckoView has no 32-bit x86 build).
     splits {
         abi {
             isEnable = true
             reset()
-            include("arm64-v8a", "x86_64")
+            include("arm64-v8a", "armeabi-v7a", "x86_64")
             isUniversalApk = false
         }
     }

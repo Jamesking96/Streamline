@@ -20,6 +20,8 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.Gravity
+import android.view.KeyEvent
+import android.view.WindowManager
 import android.view.HapticFeedbackConstants
 import android.view.View
 import android.widget.ImageView
@@ -41,6 +43,7 @@ class MainActivity : Activity() {
         private const val START_URL = "https://m.youtube.com/"
     }
 
+    private val isTv by lazy { Tv.isTv(this) }
     private lateinit var container: FrameLayout
     private lateinit var geckoView: GeckoView
     private lateinit var session: GeckoSession
@@ -73,9 +76,18 @@ class MainActivity : Activity() {
 
         val runtime = Gecko.runtime(this)
         session = GeckoSession(
-            GeckoSessionSettings.Builder()
-                .userAgentMode(GeckoSessionSettings.USER_AGENT_MODE_MOBILE)
-                .build()
+            if (isTv) {
+                // YouTube's TV interface: a TV user agent, laid out like a desktop page
+                GeckoSessionSettings.Builder()
+                    .userAgentMode(GeckoSessionSettings.USER_AGENT_MODE_DESKTOP)
+                    .viewportMode(GeckoSessionSettings.VIEWPORT_MODE_DESKTOP)
+                    .userAgentOverride(Tv.userAgent(intent))
+                    .build()
+            } else {
+                GeckoSessionSettings.Builder()
+                    .userAgentMode(GeckoSessionSettings.USER_AGENT_MODE_MOBILE)
+                    .build()
+            }
         )
         session.navigationDelegate = navigationDelegate
         session.contentDelegate = contentDelegate
@@ -119,10 +131,38 @@ class MainActivity : Activity() {
 
     /** A YouTube link passed in the launch intent (e.g. `adb shell am start ... -d <url>`), else the home page. */
     private fun startUrl(intent: Intent?): String =
-        intent?.dataString?.takeIf { DomainPolicy.isAllowed(it) && it.startsWith("https://") } ?: START_URL
+        intent?.dataString?.takeIf { DomainPolicy.isAllowed(it) && it.startsWith("https://") }
+            ?: if (isTv) Tv.START_URL else START_URL
+
+    /**
+     * TV remote: Back goes to the YouTube page as Escape, which is its "back" key, so it closes
+     * menus and steps back inside YouTube's TV interface. YouTube asks before leaving and then
+     * closes the window, which closes the app (onCloseRequest).
+     */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (isTv && event.keyCode == KeyEvent.KEYCODE_BACK && !isInPictureInPictureMode) {
+            geckoView.dispatchKeyEvent(
+                KeyEvent(
+                    event.downTime, event.eventTime, event.action, KeyEvent.KEYCODE_ESCAPE,
+                    event.repeatCount, event.metaState
+                )
+            )
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        // Development: `adb shell am start -n com.james.ytbrowser/.MainActivity --ez probe true`
+        intent.getStringExtra("helper")?.let { action ->
+            helperPort?.postMessage(JSONObject().put("action", action))
+            return
+        }
+        if (intent.getBooleanExtra("probe", false)) {
+            helperPort?.postMessage(JSONObject().put("action", "probe"))
+            return
+        }
         val url = intent.dataString
         if (url != null && DomainPolicy.isAllowed(url) && url.startsWith("https://")) session.loadUri(url)
     }
@@ -210,6 +250,11 @@ class MainActivity : Activity() {
             setFullscreen(fullScreen)
         }
 
+        // The page asked to close its window (YouTube's TV "Exit" button): close the app
+        override fun onCloseRequest(session: GeckoSession) {
+            finish()
+        }
+
         override fun onCrash(session: GeckoSession) {
             Log.e(Gecko.TAG, "Content process crashed; reloading")
             session.close()
@@ -267,6 +312,9 @@ class MainActivity : Activity() {
     private fun setPlaying(playing: Boolean) {
         if (isPlaying != playing) Log.i(Gecko.TAG, "Playback ${if (playing) "started" else "stopped"} on $currentUrl")
         isPlaying = playing
+        // Keep the screen on (and the TV's screensaver off) while a video plays
+        if (playing) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         updatePipParams()
     }
 
@@ -278,7 +326,7 @@ class MainActivity : Activity() {
             .setActions(pipActions())
         if (Build.VERSION.SDK_INT >= 31) {
             // Android 12+: go to the pop-out automatically (and smoothly) when Home is pressed mid-video
-            builder.setAutoEnterEnabled(isPlaying && isVideoPage())
+            builder.setAutoEnterEnabled(isPlaying && isVideoPage() && !isTv)
             builder.setSeamlessResizeEnabled(true)
         }
         return builder.build()
@@ -302,7 +350,7 @@ class MainActivity : Activity() {
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         Log.i(Gecko.TAG, "Leaving app: playing=$isPlaying videoPage=${isVideoPage()} media=${mediaSession != null} helper=${helperPort != null}")
-        if (!isPlaying || !isVideoPage()) return
+        if (isTv || !isPlaying || !isVideoPage()) return
         sendPipLayout(true)
         if (Build.VERSION.SDK_INT < 31) {   // Android 12+ opens it automatically (auto-enter)
             try {
@@ -423,7 +471,7 @@ class MainActivity : Activity() {
     private val swipeBackListener = object : SwipeBackGeckoView.Listener {
         // Not on Shorts (swiping down there goes to the previous Short), not in full screen video,
         // and only when there's a page to go back to.
-        override fun swipeBackAllowed() = canGoBack && !isFullscreen && !isShortsPage()
+        override fun swipeBackAllowed() = !isTv && canGoBack && !isFullscreen && !isShortsPage()
 
         override fun onSwipeBackProgress(progress: Float) {
             val p = progress.coerceAtMost(1f)
@@ -462,6 +510,10 @@ class MainActivity : Activity() {
                         Log.i(Gecko.TAG, "page: ${msg.optString("text")}")
                         return
                     }
+                    if (msg.optString("type") == "probe") {
+                        msg.optString("text").lines().forEach { Log.i(Gecko.TAG, "probe: $it") }
+                        return
+                    }
                     if (msg.optString("type") != "videoSize") return
                     val w = msg.optInt("width")
                     val h = msg.optInt("height")
@@ -489,7 +541,7 @@ class MainActivity : Activity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        if (isInPictureInPictureMode) return   // the pop-out window's shape isn't a phone rotation
+        if (isInPictureInPictureMode || isTv) return   // the pop-out's shape, or a TV, isn't a phone rotation
         val landscape = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
         when {
             // Turned sideways on a video: go full screen
